@@ -67,8 +67,11 @@ function parseModelText(t) {
 
 async function callGemini(parts, generationConfig, tried) {
   const url = GEMINI_API_BASE + '/v1beta/models/' + encodeURIComponent(GEMINI_MODEL) + ':generateContent';
+  const t0 = Date.now();
+  console.log('Appel Gemini :', GEMINI_MODEL, parts.length, 'parties');
   const r = await fetch(url, {
     method: 'POST',
+    signal: AbortSignal.timeout(40000),
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
     body: JSON.stringify({
       contents: [{ role: 'user', parts: parts }],
@@ -76,6 +79,7 @@ async function callGemini(parts, generationConfig, tried) {
     })
   });
   const j = await r.json().catch(function () { return {}; });
+  console.log('Réponse Gemini :', r.status, (Date.now() - t0) + ' ms');
   if (!r.ok) {
     const e = new Error('gemini');
     e.status = r.status;
@@ -101,6 +105,7 @@ async function transcribe(audioBase64) {
 }
 
 function geminiProblem(res, e) {
+  if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) { send(res, 502, { error: 'gemini', message: 'Gemini met trop de temps à répondre (plus de 40 secondes). Réessaie dans une minute.' }); return; }
   console.log('Erreur Gemini :', e && e.status, e && e.detail, e && e.message);
   if (e && e.status === 429) send(res, 502, { error: 'gemini', message: 'Gemini est saturé ou le quota gratuit est atteint. Réessaie dans une minute.' });
   else if (e && e.status === 404) send(res, 502, { error: 'gemini', message: 'Le modèle Gemini indiqué n’existe pas. Vérifie la variable GEMINI_MODEL.' });
