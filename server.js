@@ -65,14 +65,14 @@ function parseModelText(t) {
   return JSON.parse(t.slice(a, b + 1));
 }
 
-async function askGemini(prompt) {
+async function callGemini(parts, generationConfig) {
   const url = GEMINI_API_BASE + '/v1beta/models/' + encodeURIComponent(GEMINI_MODEL) + ':generateContent';
   const r = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
     body: JSON.stringify({
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      generationConfig: { temperature: 0.2, responseMimeType: 'application/json' }
+      contents: [{ role: 'user', parts: parts }],
+      generationConfig: generationConfig
     })
   });
   const j = await r.json().catch(function () { return {}; });
@@ -82,9 +82,28 @@ async function askGemini(prompt) {
     e.detail = (j && j.error && j.error.message) ? String(j.error.message).slice(0, 200) : '';
     throw e;
   }
-  const parts = (j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) || [];
-  const text = parts.filter(function (p) { return !p.thought; }).map(function (p) { return p.text || ''; }).join('');
+  const out = (j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) || [];
+  return out.filter(function (p) { return !p.thought; }).map(function (p) { return p.text || ''; }).join('');
+}
+
+async function askGemini(prompt) {
+  const text = await callGemini([{ text: prompt }], { temperature: 0.2, responseMimeType: 'application/json' });
   return parseModelText(text);
+}
+
+async function transcribe(audioBase64) {
+  const text = await callGemini([
+    { text: 'Transcris fidèlement cet enregistrement audio, qui est en français : c’est une consigne donnée à voix haute à un traitement de texte. Réponds uniquement par le texte prononcé, sans guillemets, sans commentaire et sans rien ajouter. S’il n’y a aucune parole audible, réponds par un texte vide.' },
+    { inlineData: { mimeType: 'audio/wav', data: audioBase64 } }
+  ], { temperature: 0 });
+  return text.trim().replace(/^["«»\s]+|["«»\s]+$/g, '');
+}
+
+function geminiProblem(res, e) {
+  if (e && e.status === 429) send(res, 502, { error: 'gemini', message: 'Gemini est saturé ou le quota gratuit est atteint. Réessaie dans une minute.' });
+  else if (e && e.status === 404) send(res, 502, { error: 'gemini', message: 'Le modèle Gemini indiqué n’existe pas. Vérifie la variable GEMINI_MODEL.' });
+  else if (e && (e.status === 400 || e.status === 403)) send(res, 502, { error: 'gemini', message: 'Gemini a refusé la demande (' + e.status + '). Vérifie la clé et le modèle. ' + (e.detail || '') });
+  else send(res, 502, { error: 'gemini', message: 'L’IA n’a pas donné une réponse exploitable. Réessaie ou reformule.' });
 }
 
 function readBody(req, limit) {
@@ -130,10 +149,24 @@ const server = http.createServer(async function (req, res) {
         if (typeof out.html !== 'string') throw new Error('format');
         send(res, 200, { html: out.html, message: typeof out.message === 'string' ? out.message : 'Fait.' });
       } catch (e) {
-        if (e && e.status === 429) send(res, 502, { error: 'gemini', message: 'Gemini est saturé ou le quota gratuit est atteint. Réessaie dans une minute.' });
-        else if (e && e.status === 404) send(res, 502, { error: 'gemini', message: 'Le modèle Gemini indiqué n’existe pas. Vérifie la variable GEMINI_MODEL.' });
-        else if (e && (e.status === 400 || e.status === 403)) send(res, 502, { error: 'gemini', message: 'Gemini a refusé la demande (' + e.status + '). Vérifie la clé et le modèle. ' + (e.detail || '') });
-        else send(res, 502, { error: 'gemini', message: 'L’IA n’a pas donné une réponse exploitable. Réessaie ou reformule.' });
+        geminiProblem(res, e);
+      }
+      return;
+    }
+    if (req.method === 'POST' && url === '/api/transcrire') {
+      let data;
+      try { data = JSON.parse(await readBody(req, 3500000)); } catch (e) { send(res, 400, { error: 'requete', message: 'Enregistrement illisible ou trop long.' }); return; }
+      if (!ACCESS_CODE || !data || data.code !== ACCESS_CODE) { send(res, 401, { error: 'code', message: 'Code d’accès incorrect.' }); return; }
+      const audio = typeof data.audio === 'string' ? data.audio : '';
+      if (!audio || audio.length > 2800000 || !/^[A-Za-z0-9+/=]+$/.test(audio)) { send(res, 400, { error: 'requete', message: 'Enregistrement vide ou trop long.' }); return; }
+      if (!GEMINI_API_KEY) { send(res, 500, { error: 'config', message: 'La clé Gemini n’est pas configurée sur le serveur.' }); return; }
+      if (tooManyForIp(clientIp(req))) { send(res, 429, { error: 'limite', message: 'Trop de demandes d’affilée. Patiente quelques minutes.' }); return; }
+      if (dayLimitReached()) { send(res, 429, { error: 'limite', message: 'La limite du jour est atteinte. Réessaie demain.' }); return; }
+      try {
+        const texte = await transcribe(audio);
+        send(res, 200, { texte: texte.slice(0, 600) });
+      } catch (e) {
+        geminiProblem(res, e);
       }
       return;
     }
