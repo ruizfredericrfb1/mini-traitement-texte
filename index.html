@@ -55,6 +55,7 @@ h1{font-size:22px;font-weight:500;margin:0 0 4px}
 #cmd:focus{outline:2px solid var(--acc);outline-offset:0}
 #msg{margin:10px 0 0;min-height:24px;font-size:15px;color:var(--mute)}
 #msg.err{color:var(--err)}
+#mic.rec{background:#c0392b;color:#fff;border-color:#c0392b}
 .chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
 .chip{font:inherit;font-size:13px;padding:5px 10px;border:1px dashed var(--line);background:transparent;color:var(--mute);border-radius:999px;cursor:pointer}
 .chip:hover{color:var(--ink);border-color:var(--mute)}
@@ -62,6 +63,7 @@ h1{font-size:22px;font-weight:500;margin:0 0 4px}
 </style>
 <div class="cmdrow">
 <input id="cmd" type="text" placeholder="Ex. : mets un carré bleu à droite du texte, qui ne bouge pas" autocomplete="off">
+<button class="btn" id="mic" type="button" title="Dicter la commande à voix haute">🎤 Parler</button>
 <button class="btn main" id="go">Exécuter</button>
 </div>
 <p id="msg" aria-live="polite"></p>
@@ -287,6 +289,66 @@ async function exportWord(){
     say('Fichier Word prêt : regarde dans tes téléchargements.')
   }catch(e){say('Le fichier n’a pas pu être créé.',true)}
 }
+
+function encodeWav(f32,rate){
+  var n=f32.length,buf=new ArrayBuffer(44+n*2),v=new DataView(buf);
+  function w(o,t){for(var i=0;i<t.length;i++)v.setUint8(o+i,t.charCodeAt(i))}
+  w(0,'RIFF');v.setUint32(4,36+n*2,true);w(8,'WAVE');w(12,'fmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);
+  v.setUint32(24,rate,true);v.setUint32(28,rate*2,true);v.setUint16(32,2,true);v.setUint16(34,16,true);w(36,'data');v.setUint32(40,n*2,true);
+  for(var i=0;i<n;i++){var x=Math.max(-1,Math.min(1,f32[i]));v.setInt16(44+i*2,x<0?x*0x8000:x*0x7FFF,true)}
+  return new Uint8Array(buf)
+}
+function toBase64(u8){var s='',C=0x8000;for(var i=0;i<u8.length;i+=C)s+=String.fromCharCode.apply(null,u8.subarray(i,i+C));return btoa(s)}
+async function blobToWav16k(blob){
+  var AC=window.AudioContext||window.webkitAudioContext,ctx=new AC();
+  var arr=await blob.arrayBuffer(),dec=await new Promise(function(ok,ko){ctx.decodeAudioData(arr,ok,ko)});
+  try{ctx.close()}catch(e){}
+  var len=Math.max(1,Math.ceil(dec.duration*16000)),off=new OfflineAudioContext(1,len,16000),src=off.createBufferSource();
+  src.buffer=dec;src.connect(off.destination);src.start();
+  var r=await off.startRendering();
+  return encodeWav(r.getChannelData(0),16000)
+}
+var mic=document.getElementById('mic'),rec=null,recChunks=[],recStream=null,recTimer=null,recStart=0,transcribing=false;
+function micIdle(){mic.className='btn';mic.textContent='🎤 Parler';mic.disabled=false}
+function stopRec(){if(rec&&rec.state==='recording')rec.stop()}
+async function startRec(){
+  if(busy||transcribing)return;
+  var code=codeEl.value.trim();
+  if(!code){say('Entre d’abord le code d’accès, juste au-dessus de la page.',true);codeEl.focus();return}
+  if(!navigator.mediaDevices||!window.MediaRecorder){say('Ce navigateur ne permet pas d’enregistrer la voix. Essaie Firefox, Chrome ou Edge récents.',true);return}
+  try{recStream=await navigator.mediaDevices.getUserMedia({audio:true})}
+  catch(e){say('Le micro est bloqué. Clique sur l’icône de cadenas à gauche de l’adresse du site, autorise le micro, puis recharge la page.',true);return}
+  recChunks=[];rec=new MediaRecorder(recStream);
+  rec.ondataavailable=function(e){if(e.data&&e.data.size)recChunks.push(e.data)};
+  rec.onstop=onRecStop;
+  rec.start();recStart=Date.now();
+  mic.className='btn rec';mic.textContent='⏹ Arrêter';
+  say('Je t’écoute… dis ta consigne, puis clique sur Arrêter.');
+  recTimer=setTimeout(stopRec,30000)
+}
+async function onRecStop(){
+  clearTimeout(recTimer);
+  try{recStream.getTracks().forEach(function(t){t.stop()})}catch(e){}
+  var dur=Date.now()-recStart;
+  if(dur<1000||!recChunks.length){micIdle();say('Enregistrement trop court. Clique sur Parler et dis ta consigne.',true);return}
+  transcribing=true;mic.disabled=true;mic.textContent='Transcription…';say('Je transcris ta voix…');
+  try{
+    var blob=new Blob(recChunks,{type:rec.mimeType||'audio/webm'});
+    var wav=await blobToWav16k(blob);
+    var resp=await fetch('/api/transcrire',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:codeEl.value.trim(),audio:toBase64(wav)})});
+    var o=await resp.json().catch(function(){return {}});
+    if(!resp.ok){say(o.error==='code'?'Code d’accès incorrect.':(o.message||'La transcription a échoué. Réessaie.'),true);return}
+    var t=String(o.texte||'').trim();
+    if(!t){say('Je n’ai rien entendu. Vérifie le micro choisi dans Windows, puis réessaie.',true);return}
+    cmd.value=t;
+    transcribing=false;micIdle();
+    await run();
+    if(msg.className!=='err')say(msg.textContent+'  (entendu : « '+t+' »)');
+    return
+  }catch(e){say('Je n’ai pas réussi à traiter l’enregistrement. Réessaie.',true)}
+  finally{transcribing=false;micIdle()}
+}
+mic.onclick=function(){if(rec&&rec.state==='recording')stopRec();else startRec()};
 go.onclick=run;dl.onclick=exportWord;
 cmd.addEventListener('keydown',function(e){if(e.key==='Enter')run()});
 cmd.addEventListener('input',function(){if(msg.className==='err')say('')});
