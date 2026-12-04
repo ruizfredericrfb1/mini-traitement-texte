@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mini traitement de texte à commandes</title>
+<style>
+:root{--bg:#f6f5f2;--card:#fff;--ink:#1f1f1d;--mute:#6b6a65;--line:#d9d7d0;--acc:#185fa5;--accbg:#e6f1fb;--err:#a32d2d}
+@media (prefers-color-scheme:dark){:root{--bg:#1b1b1a;--card:#262625;--ink:#ecebe6;--mute:#a3a29b;--line:#444441;--acc:#85b7eb;--accbg:#0c447c;--err:#f09595}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif}
+.wrap{max-width:860px;margin:0 auto;padding:20px 16px 60px}
+h1{font-size:22px;font-weight:500;margin:0 0 4px}
+.sub{color:var(--mute);margin:0 0 16px;font-size:15px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+</head>
+<body>
+<div class="wrap">
+<h1>Mini traitement de texte à commandes</h1>
+<p class="sub">Écris sur la page, puis dis ce que tu veux faire avec tes propres mots. Une IA modifie le document, et tu peux le récupérer en fichier Word.</p>
+
+<style>
+.bar{display:flex;gap:8px;margin:0 0 10px;flex-wrap:wrap}
+.btn{font:inherit;font-size:14px;padding:7px 12px;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:8px;cursor:pointer}
+.btn:hover{border-color:var(--mute)}
+.btn.main{background:var(--acc);border-color:var(--acc);color:var(--card)}
+.btn:disabled{opacity:.5;cursor:default}
+.sp{flex:1}
+.coderow{display:flex;gap:10px;align-items:center;margin:0 0 14px;font-size:14px;color:var(--mute)}
+.coderow input{font:inherit;padding:6px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink);width:220px}
+#ed{min-height:300px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:24px 28px;outline:none;font-size:16px}
+#ed:focus{border-color:var(--acc)}
+#ed table{border-collapse:collapse;width:100%;margin:10px 0;table-layout:fixed}
+#ed th,#ed td{border:1px solid var(--line);padding:7px 10px;text-align:left;vertical-align:top;min-height:34px;height:34px}
+#ed th{background:var(--accbg);font-weight:500}
+#ed table[data-invisible="1"] td,#ed table[data-invisible="1"] th{border:1px dashed var(--line);background:transparent}
+#ed h1,#ed h2,#ed h3{margin:12px 0 6px}
+</style>
+<div class="coderow"><label for="code">Code d'accès</label><input id="code" type="password" autocomplete="off" placeholder="Code donné par Frédéric"></div>
+<div class="bar">
+<button class="btn" id="undo">Annuler</button>
+<button class="btn" id="redo">Rétablir</button>
+<button class="btn" id="ex1b">Exemple : prénoms</button>
+<button class="btn" id="ex2b">Exemple : un paragraphe</button>
+<span class="sp"></span>
+<button class="btn main" id="dl">Télécharger en Word</button>
+</div>
+<div id="ed" contenteditable="true" spellcheck="true"></div>
+
+<style>
+.cmdrow{display:flex;gap:8px;margin-top:12px}
+#cmd{flex:1;font:inherit;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
+#cmd:focus{outline:2px solid var(--acc);outline-offset:0}
+#msg{margin:10px 0 0;min-height:24px;font-size:15px;color:var(--mute)}
+#msg.err{color:var(--err)}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.chip{font:inherit;font-size:13px;padding:5px 10px;border:1px dashed var(--line);background:transparent;color:var(--mute);border-radius:999px;cursor:pointer}
+.chip:hover{color:var(--ink);border-color:var(--mute)}
+.note{font-size:13px;color:var(--mute);margin:14px 0 0}
+</style>
+<div class="cmdrow">
+<input id="cmd" type="text" placeholder="Ex. : mets un carré bleu à droite du texte, qui ne bouge pas" autocomplete="off">
+<button class="btn main" id="go">Exécuter</button>
+</div>
+<p id="msg" aria-live="polite"></p>
+<div class="chips" id="chips"></div>
+<p class="note">Prototype. Les textes sont envoyés à une IA (Gemini, de Google) pour être modifiés : n'y écris pas de noms d'élèves ni de données personnelles. Les cadres en pointillés dans la page sont des tableaux invisibles : dans le fichier Word, ils n'ont aucun trait.</p>
+</div>
+
+<script>
+function buildDocx(html, JSZipLib, ParserCls) {
+  var TEXTW = 9026;
+  function esc(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+  function fmtXml(f) {
+    var x = '';
+    if (f.b) x += '<w:b/>';
+    if (f.i) x += '<w:i/>';
+    if (f.u) x += '<w:u w:val="single"/>';
+    if (f.sz) x += '<w:sz w:val="' + f.sz + '"/><w:szCs w:val="' + f.sz + '"/>';
+    return x ? '<w:rPr>' + x + '</w:rPr>' : '';
+  }
+  function inlineRuns(nodes, f) {
+    var out = '';
+    nodes.forEach(function (n) {
+      if (n.nodeType === 3) {
+        var t = n.nodeValue.replace(/\s+/g, ' ');
+        if (t.trim() === '' && t !== ' ') return;
+        out += '<w:r>' + fmtXml(f) + '<w:t xml:space="preserve">' + esc(t) + '</w:t></w:r>';
+      } else if (n.nodeType === 1) {
+        var tag = n.tagName;
+        if (tag === 'BR') { out += '<w:r><w:br/></w:r>'; return; }
+        var g = { b: f.b, i: f.i, u: f.u, sz: f.sz };
+        if (tag === 'B' || tag === 'STRONG') g.b = true;
+        if (tag === 'I' || tag === 'EM') g.i = true;
+        if (tag === 'U') g.u = true;
+        out += inlineRuns(Array.prototype.slice.call(n.childNodes), g);
+      }
+    });
+    return out;
+  }
+  function para(nodes, f, ppr) {
+    var runs = inlineRuns(nodes, f);
+    return '<w:p>' + (ppr ? '<w:pPr>' + ppr + '</w:pPr>' : '') + runs + '</w:p>';
+  }
+  var BLOCK = { DIV: 1, P: 1, H1: 1, H2: 1, H3: 1, UL: 1, OL: 1, TABLE: 1 };
+  function hexOk(s) { return /^[0-9a-fA-F]{6}$/.test(s || '') ? s.toUpperCase() : null; }
+  function blocks(node, f) {
+    var out = '', buf = [];
+    function flush() {
+      if (buf.length) {
+        var has = buf.some(function (n) { return n.nodeType === 1 || (n.nodeType === 3 && n.nodeValue.trim() !== ''); });
+        if (has) out += para(buf, f);
+        buf = [];
+      }
+    }
+    Array.prototype.forEach.call(node.childNodes, function (n) {
+      if (n.nodeType === 1 && BLOCK[n.tagName]) {
+        flush();
+        var t = n.tagName;
+        if (t === 'H1' || t === 'H2' || t === 'H3') {
+          var sz = t === 'H1' ? 36 : t === 'H2' ? 32 : 28;
+          out += para(Array.prototype.slice.call(n.childNodes), { b: true, i: f.i, u: f.u, sz: sz }, '<w:spacing w:before="200" w:after="80"/>');
+        } else if (t === 'UL' || t === 'OL') {
+          var k = 0;
+          Array.prototype.forEach.call(n.childNodes, function (li) {
+            if (li.nodeType !== 1 || li.tagName !== 'LI') return;
+            k++;
+            var lead = t === 'UL' ? '• ' : k + '. ';
+            var lt = li.ownerDocument.createTextNode(lead);
+            out += para([lt].concat(Array.prototype.slice.call(li.childNodes)), f, '<w:ind w:left="567" w:hanging="283"/>');
+          });
+        } else if (t === 'TABLE') {
+          out += table(n, f);
+        } else {
+          out += blocks(n, f);
+        }
+      } else {
+        buf.push(n);
+      }
+    });
+    flush();
+    return out;
+  }
+  function table(tb, f) {
+    var invisible = tb.getAttribute('data-invisible') === '1';
+    var rows = [];
+    Array.prototype.forEach.call(tb.querySelectorAll('tr'), function (tr) {
+      if (tr.closest('table') === tb) rows.push(tr);
+    });
+    if (!rows.length) return '';
+    var ncol = 0;
+    rows.forEach(function (r) { ncol = Math.max(ncol, r.cells.length); });
+    if (!ncol) return '';
+    var widths = [], first = rows[0].cells, total = 0, unknown = 0, i;
+    for (i = 0; i < ncol; i++) {
+      var w = first[i] ? parseFloat(first[i].getAttribute('data-largeur')) : NaN;
+      if (w > 0 && w < 100) { widths.push(w); total += w; } else { widths.push(null); unknown++; }
+    }
+    if (unknown > 0 && total >= 100) { widths = widths.map(function () { return null; }); total = 0; unknown = ncol; }
+    if (unknown === 0 && total !== 100) { var tt = total; widths = widths.map(function (w) { return w * 100 / tt; }); total = 100; }
+    var rest = unknown ? (100 - total) / unknown : 0;
+    var dxa = widths.map(function (w) { return Math.round(TEXTW * (w === null ? rest : w) / 100); });
+    var borders = invisible
+      ? '<w:tblBorders><w:top w:val="nil"/><w:left w:val="nil"/><w:bottom w:val="nil"/><w:right w:val="nil"/><w:insideH w:val="nil"/><w:insideV w:val="nil"/></w:tblBorders>'
+      : '<w:tblBorders>' + ['top', 'left', 'bottom', 'right', 'insideH', 'insideV'].map(function (s) {
+        return '<w:' + s + ' w:val="single" w:sz="4" w:space="0" w:color="999999"/>';
+      }).join('') + '</w:tblBorders>';
+    var x = '<w:tbl><w:tblPr><w:tblW w:w="' + TEXTW + '" w:type="dxa"/>' + borders +
+      '<w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="60" w:type="dxa"/><w:left w:w="110" w:type="dxa"/><w:bottom w:w="60" w:type="dxa"/><w:right w:w="110" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>' +
+      dxa.map(function (d) { return '<w:gridCol w:w="' + d + '"/>'; }).join('') + '</w:tblGrid>';
+    rows.forEach(function (tr) {
+      x += '<w:tr><w:trPr><w:cantSplit/></w:trPr>';
+      for (var c = 0; c < ncol; c++) {
+        var cell = tr.cells[c];
+        var fond = cell ? hexOk(cell.getAttribute('data-fond')) : null;
+        var isTh = cell && cell.tagName === 'TH';
+        if (!fond && isTh && !invisible) fond = 'DCE9F7';
+        var tcpr = '<w:tcW w:w="' + dxa[c] + '" w:type="dxa"/>' + (fond ? '<w:shd w:val="clear" w:color="auto" w:fill="' + fond + '"/>' : '');
+        var inner = cell ? blocks(cell, { b: isTh || f.b, i: f.i, u: f.u, sz: f.sz }) : '';
+        if (!inner) inner = '<w:p/>';
+        if (!/<\/w:p>$|<w:p\/>$/.test(inner)) inner += '<w:p/>';
+        x += '<w:tc><w:tcPr>' + tcpr + '</w:tcPr>' + inner + '</w:tc>';
+      }
+      x += '</w:tr>';
+    });
+    x += '</w:tbl><w:p/>';
+    return x;
+  }
+  var doc = new ParserCls().parseFromString('<body>' + html + '</body>', 'text/html');
+  var body = blocks(doc.body, {});
+  if (!body) body = '<w:p/>';
+  var NS = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
+  var documentXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document ' + NS + '><w:body>' + body +
+    '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr></w:body></w:document>';
+  var stylesXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="Calibri" w:cs="Calibri"/><w:sz w:val="22"/><w:szCs w:val="22"/><w:lang w:val="fr-FR"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after="120" w:line="264" w:lineRule="auto"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style><w:style w:type="table" w:default="1" w:styleId="TableNormal"><w:name w:val="Normal Table"/><w:uiPriority w:val="99"/><w:semiHidden/><w:tblPr><w:tblInd w:w="0" w:type="dxa"/><w:tblCellMar><w:top w:w="0" w:type="dxa"/><w:left w:w="108" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="108" w:type="dxa"/></w:tblCellMar></w:tblPr></w:style></w:styles>';
+  var ct = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>';
+  var rels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>';
+  var docRels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>';
+  var zip = new JSZipLib();
+  zip.file('[Content_Types].xml', ct);
+  zip.file('_rels/.rels', rels);
+  zip.file('word/document.xml', documentXml);
+  zip.file('word/styles.xml', stylesXml);
+  zip.file('word/_rels/document.xml.rels', docRels);
+  return zip;
+}
+
+</script>
+<script>
+var ed=document.getElementById('ed'),cmd=document.getElementById('cmd'),msg=document.getElementById('msg'),go=document.getElementById('go'),dl=document.getElementById('dl');
+var START1='<div>Camille</div><div>Ludo</div><div>Inès</div><div>Mathis</div><div>Emma</div><div>Hugo</div>';
+var START2='<h1>Le rôle du vendeur</h1><div>Le vendeur est le premier contact entre le magasin et le client. Il accueille la personne, l’écoute pour comprendre ce qu’elle cherche, puis lui présente le produit qui répond le mieux à son besoin.</div><div>Quand le client hésite, le vendeur répond à ses objections avec calme et des arguments précis. À la fin, il propose de conclure la vente et prend congé en remerciant le client.</div>';
+var past=[],future=[],busy=false,codeEl=document.getElementById('code');
+var ALLOWED={DIV:1,P:1,TABLE:1,THEAD:1,TBODY:1,TR:1,TH:1,TD:1,B:1,STRONG:1,I:1,EM:1,U:1,UL:1,OL:1,LI:1,H1:1,H2:1,H3:1,BR:1,SPAN:1};
+function clean(html){
+  var doc=new DOMParser().parseFromString('<body>'+html+'</body>','text/html');
+  var out=document.createElement('div');
+  (function walk(src,dst){
+    Array.prototype.forEach.call(src.childNodes,function(n){
+      if(n.nodeType===3){dst.appendChild(document.createTextNode(n.nodeValue));return}
+      if(n.nodeType!==1)return;
+      var t=n.tagName;
+      if(t==='SCRIPT'||t==='STYLE')return;
+      if(ALLOWED[t]){
+        var e=document.createElement(t.toLowerCase());
+        if(t==='TABLE'&&n.getAttribute('data-invisible')==='1')e.setAttribute('data-invisible','1');
+        if(t==='TD'||t==='TH'){
+          var f=n.getAttribute('data-fond');if(f&&/^[0-9a-fA-F]{6}$/.test(f))e.setAttribute('data-fond',f);
+          var l=parseFloat(n.getAttribute('data-largeur'));if(l>=5&&l<=95)e.setAttribute('data-largeur',String(Math.round(l)));
+        }
+        dst.appendChild(e);walk(n,e)
+      }else walk(n,dst)
+    })
+  })(doc.body,out);
+  return out.innerHTML
+}
+function decorate(){
+  Array.prototype.forEach.call(ed.querySelectorAll('[data-fond]'),function(e){e.style.background='#'+e.getAttribute('data-fond')});
+  Array.prototype.forEach.call(ed.querySelectorAll('[data-largeur]'),function(e){if(e.parentNode.rowIndex===0)e.style.width=e.getAttribute('data-largeur')+'%'})
+}
+function say(t,bad){msg.textContent=t;msg.className=bad?'err':''}
+function setHtml(h){ed.innerHTML=clean(h);decorate()}
+function snap(){past.push(clean(ed.innerHTML));future=[];if(past.length>50)past.shift()}
+function setBusy(b){busy=b;go.disabled=b;go.textContent=b?'En cours…':'Exécuter'}
+function parseAnswer(t){
+  t=String(t||'').replace(/^```(?:json)?\s*/i,'').replace(/```\s*$/,'').trim();
+  var a=t.indexOf('{'),b=t.lastIndexOf('}');
+  if(a<0||b<0)throw new Error('format');
+  return JSON.parse(t.slice(a,b+1))
+}
+async function run(){
+  if(busy)return;
+  var c=cmd.value.trim();
+  if(!c){say('Écris d’abord une commande.',true);return}
+  var code=codeEl.value.trim();
+  if(!code){say('Entre le code d’accès, juste au-dessus de la page.',true);codeEl.focus();return}
+  try{localStorage.setItem('mtc_code',code)}catch(e){}
+  setBusy(true);say('L’IA travaille…');
+  var current=clean(ed.innerHTML);
+  try{
+    var resp=await fetch('/api/commande',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:code,html:current,commande:c})});
+    var o=await resp.json().catch(function(){return {}});
+    if(!resp.ok){
+      if(o.error==='code')say('Code d’accès incorrect.',true);
+      else say(o.message||'L’IA n’a pas répondu. Réessaie dans un instant.',true);
+      return
+    }
+    if(typeof o.html!=='string')throw new Error('format');
+    var h=clean(o.html);
+    if(h!==current){snap();setHtml(h)}
+    say(typeof o.message==='string'?o.message:'Fait.');
+    cmd.value=''
+  }catch(e){say('Je n’ai pas réussi à appliquer la commande. Reformule ou réessaie.',true)}
+  finally{setBusy(false)}
+}
+async function exportWord(){
+  if(typeof JSZip==='undefined'){say('La bibliothèque d’export n’a pas pu se charger. Recharge la page.',true);return}
+  try{
+    var blob=await buildDocx(clean(ed.innerHTML),JSZip,DOMParser).generateAsync({type:'blob',mimeType:'application/vnd.openxmlformats-officedocument.wordprocessingml.document'});
+    var url=URL.createObjectURL(blob),a=document.createElement('a');
+    a.href=url;a.download='Document.docx';document.body.appendChild(a);a.click();a.remove();
+    setTimeout(function(){URL.revokeObjectURL(url)},4000);
+    say('Fichier Word prêt : regarde dans tes téléchargements.')
+  }catch(e){say('Le fichier n’a pas pu être créé.',true)}
+}
+go.onclick=run;dl.onclick=exportWord;
+cmd.addEventListener('keydown',function(e){if(e.key==='Enter')run()});
+cmd.addEventListener('input',function(){if(msg.className==='err')say('')});
+document.getElementById('undo').onclick=function(){if(!past.length){say('Rien à annuler.',true);return}future.push(clean(ed.innerHTML));setHtml(past.pop());say('Annulé.')};
+document.getElementById('redo').onclick=function(){if(!future.length){say('Rien à rétablir.',true);return}past.push(clean(ed.innerHTML));setHtml(future.pop());say('Rétabli.')};
+document.getElementById('ex1b').onclick=function(){snap();setHtml(START1);say('Exemple remis : liste de prénoms.')};
+document.getElementById('ex2b').onclick=function(){snap();setHtml(START2);say('Exemple remis : un paragraphe.')};
+var EX=['mets un carré bleu à droite du texte, qui ne bouge pas','mets plutôt le carré à gauche et en rouge','fais un tableau de 4 colonnes et mets les noms dans la premiere, intitulée Élèves','ajoute une colonne Note sur 20','trie les élèves par ordre alphabétique','ajoute un titre « Classe de 2de MRC » au-dessus'];
+EX.forEach(function(t){var b=document.createElement('button');b.className='chip';b.textContent=t;b.onclick=function(){cmd.value=t;cmd.focus()};document.getElementById('chips').appendChild(b)});
+setHtml(START2);
+try{codeEl.value=localStorage.getItem('mtc_code')||''}catch(e){}
+</script>
+</body>
+</html>

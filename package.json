@@ -1,0 +1,12 @@
+{
+  "name": "mini-traitement-de-texte",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Prototype de traitement de texte piloté par commandes en français",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
