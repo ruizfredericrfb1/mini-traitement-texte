@@ -299,56 +299,60 @@ function encodeWav(f32,rate){
   return new Uint8Array(buf)
 }
 function toBase64(u8){var s='',C=0x8000;for(var i=0;i<u8.length;i+=C)s+=String.fromCharCode.apply(null,u8.subarray(i,i+C));return btoa(s)}
-async function blobToWav16k(blob){
-  var AC=window.AudioContext||window.webkitAudioContext,ctx=new AC();
-  var arr=await blob.arrayBuffer(),dec=await new Promise(function(ok,ko){ctx.decodeAudioData(arr,ok,ko)});
-  try{ctx.close()}catch(e){}
-  var len=Math.max(1,Math.ceil(dec.duration*16000)),off=new OfflineAudioContext(1,len,16000),src=off.createBufferSource();
-  src.buffer=dec;src.connect(off.destination);src.start();
-  var r=await off.startRendering();
-  return encodeWav(r.getChannelData(0),16000)
+function resample16k(f32,rate){
+  if(rate===16000)return f32;
+  var ratio=rate/16000,n=Math.floor(f32.length/ratio),out=new Float32Array(n);
+  for(var i=0;i<n;i++){var a=Math.floor(i*ratio),b=Math.min(f32.length,Math.floor((i+1)*ratio)),sum=0,c=0;for(var j=a;j<b;j++){sum+=f32[j];c++}out[i]=c?sum/c:0}
+  return out
 }
-var mic=document.getElementById('mic'),rec=null,recChunks=[],recStream=null,recTimer=null,recStart=0,transcribing=false;
+var mic=document.getElementById('mic'),recCtx=null,recProc=null,recSrc=null,recStream=null,recChunks=[],recTimer=null,recStart=0,recording=false,transcribing=false;
 function micIdle(){mic.className='btn';mic.textContent='🎤 Parler';mic.disabled=false}
-function stopRec(){if(rec&&rec.state==='recording')rec.stop()}
 async function startRec(){
   if(busy||transcribing)return;
-  var code=codeEl.value.trim();
-  if(!code){say('Entre d’abord le code d’accès, juste au-dessus de la page.',true);codeEl.focus();return}
-  if(!navigator.mediaDevices||!window.MediaRecorder){say('Ce navigateur ne permet pas d’enregistrer la voix. Essaie Firefox, Chrome ou Edge récents.',true);return}
+  if(!codeEl.value.trim()){say('Entre d’abord le code d’accès, juste au-dessus de la page.',true);codeEl.focus();return}
+  var AC=window.AudioContext||window.webkitAudioContext;
+  if(!navigator.mediaDevices||!AC){say('Ce navigateur ne permet pas d’enregistrer la voix. Essaie Firefox, Chrome ou Edge récents.',true);return}
   try{recStream=await navigator.mediaDevices.getUserMedia({audio:true})}
-  catch(e){say('Le micro est bloqué. Clique sur l’icône de cadenas à gauche de l’adresse du site, autorise le micro, puis recharge la page.',true);return}
-  recChunks=[];rec=new MediaRecorder(recStream);
-  rec.ondataavailable=function(e){if(e.data&&e.data.size)recChunks.push(e.data)};
-  rec.onstop=onRecStop;
-  rec.start();recStart=Date.now();
+  catch(e){say('Le micro est bloqué. Clique sur l’icône du micro ou du cadenas à gauche de l’adresse du site, autorise-le, puis recharge la page.',true);return}
+  recChunks=[];recCtx=new AC();
+  recSrc=recCtx.createMediaStreamSource(recStream);
+  recProc=recCtx.createScriptProcessor(4096,1,1);
+  recProc.onaudioprocess=function(e){if(recording)recChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)))};
+  recSrc.connect(recProc);recProc.connect(recCtx.destination);
+  recording=true;recStart=Date.now();
   mic.className='btn rec';mic.textContent='⏹ Arrêter';
   say('Je t’écoute… dis ta consigne, puis clique sur Arrêter.');
   recTimer=setTimeout(stopRec,30000)
 }
-async function onRecStop(){
-  clearTimeout(recTimer);
+function stopRec(){
+  if(!recording)return;
+  recording=false;clearTimeout(recTimer);
+  var rate=recCtx.sampleRate,dur=Date.now()-recStart;
+  try{recProc.disconnect();recSrc.disconnect()}catch(e){}
   try{recStream.getTracks().forEach(function(t){t.stop()})}catch(e){}
-  var dur=Date.now()-recStart;
-  if(dur<1000||!recChunks.length){micIdle();say('Enregistrement trop court. Clique sur Parler et dis ta consigne.',true);return}
+  try{recCtx.close()}catch(e){}
+  var total=0;recChunks.forEach(function(c){total+=c.length});
+  if(dur<1000||total<rate/2){micIdle();say('Enregistrement trop court. Clique sur Parler et dis ta consigne.',true);return}
+  var all=new Float32Array(total),pos=0;recChunks.forEach(function(c){all.set(c,pos);pos+=c.length});
+  recChunks=[];
+  sendAudio(encodeWav(resample16k(all,rate),16000))
+}
+async function sendAudio(wav){
   transcribing=true;mic.disabled=true;mic.textContent='Transcription…';say('Je transcris ta voix…');
+  var ctl=new AbortController(),to=setTimeout(function(){ctl.abort()},60000),t='';
   try{
-    var blob=new Blob(recChunks,{type:rec.mimeType||'audio/webm'});
-    var wav=await blobToWav16k(blob);
-    var resp=await fetch('/api/transcrire',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:codeEl.value.trim(),audio:toBase64(wav)})});
+    var resp=await fetch('/api/transcrire',{method:'POST',signal:ctl.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({code:codeEl.value.trim(),audio:toBase64(wav)})});
     var o=await resp.json().catch(function(){return {}});
     if(!resp.ok){say(o.error==='code'?'Code d’accès incorrect.':(o.message||'La transcription a échoué. Réessaie.'),true);return}
-    var t=String(o.texte||'').trim();
+    t=String(o.texte||'').trim();
     if(!t){say('Je n’ai rien entendu. Vérifie le micro choisi dans Windows, puis réessaie.',true);return}
-    cmd.value=t;
-    transcribing=false;micIdle();
-    await run();
-    if(msg.className!=='err')say(msg.textContent+'  (entendu : « '+t+' »)');
-    return
-  }catch(e){say('Je n’ai pas réussi à traiter l’enregistrement. Réessaie.',true)}
-  finally{transcribing=false;micIdle()}
+  }catch(e){say(e&&e.name==='AbortError'?'Le serveur met trop de temps à répondre. Réessaie dans une minute.':'Je n’ai pas réussi à envoyer l’enregistrement. Réessaie.',true);return}
+  finally{clearTimeout(to);transcribing=false;micIdle()}
+  cmd.value=t;
+  await run();
+  if(msg.className!=='err')say(msg.textContent+'  (entendu : « '+t+' »)')
 }
-mic.onclick=function(){if(rec&&rec.state==='recording')stopRec();else startRec()};
+mic.onclick=function(){if(recording)stopRec();else startRec()};
 go.onclick=run;dl.onclick=exportWord;
 cmd.addEventListener('keydown',function(e){if(e.key==='Enter')run()});
 cmd.addEventListener('input',function(){if(msg.className==='err')say('')});
