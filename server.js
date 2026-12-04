@@ -65,13 +65,37 @@ function parseModelText(t) {
   return JSON.parse(t.slice(a, b + 1));
 }
 
-async function callGemini(parts, generationConfig, tried) {
-  const url = GEMINI_API_BASE + '/v1beta/models/' + encodeURIComponent(GEMINI_MODEL) + ':generateContent';
+let modelCache = { at: 0, list: [] };
+async function discoverModels() {
+  if (Date.now() - modelCache.at < 3600000) return modelCache.list;
+  let list = [];
+  try {
+    const r = await fetch(GEMINI_API_BASE + '/v1beta/models?pageSize=200', {
+      headers: { 'x-goog-api-key': GEMINI_API_KEY },
+      signal: AbortSignal.timeout(8000)
+    });
+    const j = await r.json();
+    list = ((j && j.models) || [])
+      .filter(function (m) { return (m.supportedGenerationMethods || []).indexOf('generateContent') >= 0; })
+      .map(function (m) { return String(m.name || '').replace(/^models\//, ''); })
+      .filter(function (n) { return /flash/.test(n) && !/(image|tts|live|audio|robotics|embedding|exp|latest)/.test(n); })
+      .sort(function (x, y) {
+        const lx = /lite/.test(x) ? 1 : 0, ly = /lite/.test(y) ? 1 : 0;
+        if (lx !== ly) return lx - ly;
+        const vx = parseFloat((x.match(/(\d+(?:\.\d+)?)/) || [0, 0])[1]), vy = parseFloat((y.match(/(\d+(?:\.\d+)?)/) || [0, 0])[1]);
+        return vy - vx;
+      });
+  } catch (e) { list = []; }
+  modelCache = { at: Date.now(), list: list };
+  return list;
+}
+
+async function callGeminiModel(model, parts, generationConfig) {
+  const url = GEMINI_API_BASE + '/v1beta/models/' + encodeURIComponent(model) + ':generateContent';
   const t0 = Date.now();
-  console.log('Appel Gemini :', GEMINI_MODEL, parts.length, 'parties');
   const r = await fetch(url, {
     method: 'POST',
-    signal: AbortSignal.timeout(40000),
+    signal: AbortSignal.timeout(25000),
     headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
     body: JSON.stringify({
       contents: [{ role: 'user', parts: parts }],
@@ -79,16 +103,36 @@ async function callGemini(parts, generationConfig, tried) {
     })
   });
   const j = await r.json().catch(function () { return {}; });
-  console.log('Réponse Gemini :', r.status, (Date.now() - t0) + ' ms');
+  console.log('Gemini', model, r.status, (Date.now() - t0) + ' ms');
   if (!r.ok) {
     const e = new Error('gemini');
     e.status = r.status;
     e.detail = (j && j.error && j.error.message) ? String(j.error.message).slice(0, 200) : '';
-    if (!tried && (r.status === 500 || r.status === 503)) { await new Promise(function (ok) { setTimeout(ok, 1500); }); return callGemini(parts, generationConfig, true); }
     throw e;
   }
   const out = (j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) || [];
   return out.filter(function (p) { return !p.thought; }).map(function (p) { return p.text || ''; }).join('');
+}
+
+async function callGemini(parts, generationConfig) {
+  const tried = [GEMINI_MODEL];
+  let lastErr;
+  try { return await callGeminiModel(GEMINI_MODEL, parts, generationConfig); }
+  catch (e) {
+    lastErr = e;
+    const again = e && (e.name === 'TimeoutError' || e.name === 'AbortError' || [404, 429, 500, 503].indexOf(e.status) >= 0);
+    if (!again) throw e;
+  }
+  const others = (await discoverModels()).filter(function (m) { return tried.indexOf(m) < 0; }).slice(0, 3);
+  for (let i = 0; i < others.length; i++) {
+    try { return await callGeminiModel(others[i], parts, generationConfig); }
+    catch (e) {
+      lastErr = e;
+      const again = e && (e.name === 'TimeoutError' || e.name === 'AbortError' || [404, 429, 500, 503].indexOf(e.status) >= 0);
+      if (!again) throw e;
+    }
+  }
+  throw lastErr;
 }
 
 async function askGemini(prompt) {
@@ -105,7 +149,7 @@ async function transcribe(audioBase64) {
 }
 
 function geminiProblem(res, e) {
-  if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) { send(res, 502, { error: 'gemini', message: 'Gemini met trop de temps à répondre (plus de 40 secondes). Réessaie dans une minute.' }); return; }
+  if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) { send(res, 502, { error: 'gemini', message: 'Gemini met trop de temps à répondre (plus de 25 secondes). Réessaie dans une minute.' }); return; }
   console.log('Erreur Gemini :', e && e.status, e && e.detail, e && e.message);
   if (e && e.status === 429) send(res, 502, { error: 'gemini', message: 'Gemini est saturé ou le quota gratuit est atteint. Réessaie dans une minute.' });
   else if (e && e.status === 404) send(res, 502, { error: 'gemini', message: 'Le modèle Gemini indiqué n’existe pas. Vérifie la variable GEMINI_MODEL.' });
