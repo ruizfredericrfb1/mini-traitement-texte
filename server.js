@@ -65,7 +65,7 @@ function parseModelText(t) {
   return JSON.parse(t.slice(a, b + 1));
 }
 
-async function callGemini(parts, generationConfig) {
+async function callGemini(parts, generationConfig, tried) {
   const url = GEMINI_API_BASE + '/v1beta/models/' + encodeURIComponent(GEMINI_MODEL) + ':generateContent';
   const r = await fetch(url, {
     method: 'POST',
@@ -80,6 +80,7 @@ async function callGemini(parts, generationConfig) {
     const e = new Error('gemini');
     e.status = r.status;
     e.detail = (j && j.error && j.error.message) ? String(j.error.message).slice(0, 200) : '';
+    if (!tried && (r.status === 500 || r.status === 503)) { await new Promise(function (ok) { setTimeout(ok, 1500); }); return callGemini(parts, generationConfig, true); }
     throw e;
   }
   const out = (j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) || [];
@@ -100,9 +101,11 @@ async function transcribe(audioBase64) {
 }
 
 function geminiProblem(res, e) {
+  console.log('Erreur Gemini :', e && e.status, e && e.detail, e && e.message);
   if (e && e.status === 429) send(res, 502, { error: 'gemini', message: 'Gemini est saturé ou le quota gratuit est atteint. Réessaie dans une minute.' });
   else if (e && e.status === 404) send(res, 502, { error: 'gemini', message: 'Le modèle Gemini indiqué n’existe pas. Vérifie la variable GEMINI_MODEL.' });
   else if (e && (e.status === 400 || e.status === 403)) send(res, 502, { error: 'gemini', message: 'Gemini a refusé la demande (' + e.status + '). Vérifie la clé et le modèle. ' + (e.detail || '') });
+  else if (e && e.status) send(res, 502, { error: 'gemini', message: 'Gemini ne répond pas correctement (erreur ' + e.status + '). Réessaie dans une minute. ' + (e.detail || '') });
   else send(res, 502, { error: 'gemini', message: 'L’IA n’a pas donné une réponse exploitable. Réessaie ou reformule.' });
 }
 
