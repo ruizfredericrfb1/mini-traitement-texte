@@ -44,17 +44,35 @@ function dayLimitReached() {
   return false;
 }
 
-function buildPrompt(html, commande) {
-  return 'Tu es le moteur d’un traitement de texte. Voici le document actuel en HTML, puis une commande de l’utilisateur, écrite en français courant (elle peut contenir des fautes, être incomplète ou corriger une commande précédente).\n\n' +
-    'Règles :\n' +
+function buildPrompt(html, commande, selection) {
+  const couleurs = 'rouge C0392B, bleu 2E75B6, vert 3B8E4F, jaune E5B80B, orange E67E22, violet 7D3C98, rose E91E8C, gris 888888, noir 000000, blanc FFFFFF, marron 8B5A2B';
+  return 'Tu es le moteur d’un traitement de texte complet (comme Word). Voici le document actuel en HTML, puis une commande de l’utilisateur, écrite en français courant (elle peut contenir des fautes, être incomplète ou corriger une commande précédente).\n\n' +
+    'Règles générales :\n' +
     '- Applique la commande au document et change le moins de choses possible : tout ce qui n’est pas concerné reste identique.\n' +
     '- N’invente aucun contenu que l’utilisateur n’a pas donné (laisse les cellules vides si on ne te dit pas quoi y mettre).\n' +
-    '- Quand tu mets des noms ou du texte existant dans un tableau, retire-les de leur place d’origine pour ne pas les avoir en double.\n' +
-    '- Pour un tableau : <table><tr><th>…</th></tr><tr><td>…</td></tr></table>, avec la première ligne en <th>.\n' +
-    '- Pour placer un élément (un carré de couleur, ou un bloc de texte) à côté d’un texte, de façon qui ne bouge jamais : utilise un tableau invisible à une ligne, <table data-invisible="1"><tr><td data-largeur="75">…le texte…</td><td data-largeur="25" data-fond="2E75B6"></td></tr></table>. Le carré est la cellule colorée : data-fond = couleur en 6 caractères hexadécimaux sans # (bleu 2E75B6, rouge C0392B, vert 3B8E4F, jaune E5B80B, orange E67E22, gris 888888) et data-largeur = pourcentage de la largeur (nombre entier ; les largeurs de la ligne doivent faire 100 au total). Le carré à gauche ou à droite dépend de l’ordre des cellules. Le texte qui devait être à côté du carré passe dans l’autre cellule, et sort de son emplacement d’origine.\n' +
-    '- Attributs autorisés uniquement : data-invisible, data-fond, data-largeur. Balises autorisées uniquement : div, p, table, thead, tbody, tr, th, td, b, strong, i, em, u, ul, ol, li, h1, h2, h3, br, span. Aucun style.\n' +
-    '- Si la commande est impossible ou trop floue, ne modifie rien et explique en une phrase dans "message".\n\n' +
-    'Réponds uniquement par un objet JSON : {"html":"<le document complet modifié>","message":"<une phrase courte en français, au passé, qui dit ce qui a été fait, ex. : Tableau de 4 colonnes créé, 6 noms placés dans la colonne Élèves.>"}\n\n' +
+    '- Quand tu déplaces du texte existant (dans un tableau par exemple), retire-le de sa place d’origine pour ne pas l’avoir en double.\n' +
+    '- Quand l’utilisateur dit « le titre », c’est le premier titre (h1, h2, h3) ou à défaut la première ligne ; « le texte » ou « tout » = tout le document ; « le paragraphe » = le paragraphe cité ou le dernier.\n' +
+    (selection ? '- L’utilisateur a sélectionné ce passage : « ' + selection.replace(/[\r\n]+/g, ' ') + ' ». Si la commande parle de « ça », « la sélection », « ce passage », « ce mot », elle s’applique à ce passage seulement.\n' : '') +
+    '\nVocabulaire de mise en forme (tout est exprimé par des balises et des attributs, jamais par style) :\n' +
+    '- Gras : <b>…</b>. Italique : <i>…</i>. Souligné : <u>…</u>. Barré : <s>…</s>. Exposant : <sup>…</sup>. Indice : <sub>…</sub>.\n' +
+    '- Couleur du texte : <span data-couleur="C0392B">…</span> (code de 6 caractères sans #). Couleurs : ' + couleurs + '. Surlignage (fond derrière le texte) : <span data-surlignage="E5B80B">…</span>.\n' +
+    '- Taille du texte en points (8 à 72) : <span data-taille="14">…</span>. Police : <span data-police="Arial">…</span> parmi Arial, Times New Roman, Calibri, Verdana, Georgia, Courier New, Comic Sans MS. Ces attributs peuvent aussi se mettre sur p, h1, h2, h3, li, td, th pour tout le bloc ; on peut combiner plusieurs attributs sur le même span.\n' +
+    '- Alignement d’un paragraphe ou titre : data-align="left|center|right|justify" sur p, h1, h2, h3, li, td, th.\n' +
+    '- Retrait (décalage vers la droite) : data-retrait="1" à "8" sur p. Interligne : data-interligne="1", "1.15", "1.5" ou "2" sur p.\n' +
+    '- Descendre d’une ligne / ligne vide : ajoute un <p><br></p>. Retour à la ligne dans un même paragraphe : <br>.\n' +
+    '- Nouveau paragraphe : <p>…</p>. Titres : h1 (grand), h2, h3. Listes à puces : <ul><li>…</li></ul>, numérotées : <ol><li>…</li></ol>.\n' +
+    '- Ligne de séparation horizontale : <hr>. Saut de page : <div data-saut="page"></div>.\n' +
+    '- Tableau : <table><tr><th>…</th></tr><tr><td>…</td></tr></table>, première ligne en <th>.\n' +
+    '- Pour placer un élément (un carré de couleur, ou un bloc de texte) à côté d’un texte, de façon qui ne bouge jamais : tableau invisible à une ligne, <table data-invisible="1"><tr><td data-largeur="75">…le texte…</td><td data-largeur="25" data-fond="2E75B6"></td></tr></table>. Le carré est la cellule colorée (data-fond = couleur hexadécimale 6 caractères sans #) et data-largeur = pourcentage (entier, total 100). Le carré à gauche ou à droite dépend de l’ordre des cellules.\n' +
+    '- Pour mettre en forme SEULEMENT un mot ou une phrase au milieu d’un texte : entoure exactement ce mot ou cette phrase par la balise ou le span voulu (ex. Il faut <span data-couleur="C0392B">absolument</span> venir.), sans toucher au reste ; si le mot apparaît plusieurs fois, applique-le à toutes les occurrences sauf si l’utilisateur précise laquelle.\n' +
+    '- Déplacer, descendre ou monter une phrase, un paragraphe ou un mot : retire-le de son emplacement d’origine et remets-le à son nouvel emplacement (« à la fin » = tout en bas du document, « au début » = tout en haut). Supprimer : retire-le. Remplacer / corriger : modifie le texte, y compris toutes les occurrences si on dit « tous ». Dupliquer / copier : ajoute une copie. Mettre en majuscules ou minuscules : change les lettres du texte lui-même. Corriger l’orthographe : corrige sans changer le sens.\n' +
+    '- Lien internet : <a href="https://…">texte</a> (adresse complète commençant par http:// ou https://). Case à cocher : écris « ☐ » devant la ligne. Symboles et caractères spéciaux : écris-les directement (€, °, →, ✓…).\n' +
+    '- Mise en page du document (orientation, marges, numéros de page, en-tête, pied de page) : le TOUT premier élément du document est un bloc unique <div data-page="1" data-orientation="portrait|paysage" data-marges="etroites|normales|larges" data-numeros="1" data-entete="texte" data-pied="texte"></div> ; crée-le s’il n’existe pas, modifie ses attributs s’il existe, ne mets que les attributs voulus, garde les autres, et ne mets jamais de texte dedans. Numéros de page = data-numeros="1" ; les retirer = enlève l’attribut.\n' +
+    '- Si on te pose une question sur le document (combien de mots, de phrases, de lignes, quel est le titre…), renvoie le document IDENTIQUE et mets la réponse dans "message".\n' +
+    '- Une demande de couleur pour du TEXTE (« titre en rouge ») se fait avec data-couleur, jamais avec un carré ni une cellule colorée. Un carré coloré n’est fait que si on demande explicitement un carré, un cadre ou un fond.\n' +
+    '- Attributs autorisés uniquement : href (sur a), data-page, data-orientation, data-marges, data-numeros, data-entete, data-pied, data-invisible, data-fond, data-largeur, data-couleur, data-surlignage, data-taille, data-police, data-align, data-retrait, data-interligne, data-saut. Balises autorisées uniquement : div, p, table, thead, tbody, tr, th, td, b, strong, i, em, u, s, sub, sup, a, ul, ol, li, h1, h2, h3, br, hr, span. Aucun attribut style.\n' +
+    '- Si la commande est impossible avec ce vocabulaire (images, colonnes, notes de bas de page, table des matières…), ou trop floue, ne modifie RIEN : renvoie le document identique et dis clairement dans "message" que ce n’est pas possible. Ne remplace jamais une demande par autre chose.\n\n' +
+    'Réponds uniquement par un objet JSON : {"html":"<le document complet modifié>","message":"<une phrase courte en français, au passé, qui dit ce qui a été fait, ex. : Titre mis en rouge et en gras.>"}\n\n' +
     'DOCUMENT :\n' + html + '\n\nCOMMANDE :\n' + commande;
 }
 
@@ -197,7 +215,8 @@ const server = http.createServer(async function (req, res) {
       if (tooManyForIp(clientIp(req))) { send(res, 429, { error: 'limite', message: 'Trop de demandes d’affilée. Patiente quelques minutes.' }); return; }
       if (dayLimitReached()) { send(res, 429, { error: 'limite', message: 'La limite du jour est atteinte. Réessaie demain.' }); return; }
       try {
-        const out = await askGemini(buildPrompt(html, commande));
+        const selection = typeof data.selection === 'string' ? data.selection.slice(0, 600) : '';
+        const out = await askGemini(buildPrompt(html, commande, selection));
         if (typeof out.html !== 'string') throw new Error('format');
         send(res, 200, { html: out.html, message: typeof out.message === 'string' ? out.message : 'Fait.' });
       } catch (e) {
