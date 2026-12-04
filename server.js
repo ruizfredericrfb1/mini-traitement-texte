@@ -111,16 +111,19 @@ async function discoverModels() {
 async function callGeminiModel(model, parts, generationConfig) {
   const url = GEMINI_API_BASE + '/v1beta/models/' + encodeURIComponent(model) + ':generateContent';
   const t0 = Date.now();
-  const r = await fetch(url, {
-    method: 'POST',
-    signal: AbortSignal.timeout(25000),
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
-    body: JSON.stringify({
-      contents: [{ role: 'user', parts: parts }],
-      generationConfig: generationConfig
-    })
-  });
-  const j = await r.json().catch(function () { return {}; });
+  async function once(cfg) {
+    const r0 = await fetch(url, {
+      method: 'POST',
+      signal: AbortSignal.timeout(25000),
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': GEMINI_API_KEY },
+      body: JSON.stringify({ contents: [{ role: 'user', parts: parts }], generationConfig: cfg })
+    });
+    const j0 = await r0.json().catch(function () { return {}; });
+    return { r: r0, j: j0 };
+  }
+  let res0 = await once(Object.assign({}, generationConfig, { thinkingConfig: { thinkingBudget: 0 } }));
+  if (res0.r.status === 400) res0 = await once(generationConfig);
+  const r = res0.r, j = res0.j;
   console.log('Gemini', model, r.status, (Date.now() - t0) + ' ms');
   if (!r.ok) {
     const e = new Error('gemini');
@@ -132,25 +135,42 @@ async function callGeminiModel(model, parts, generationConfig) {
   return out.filter(function (p) { return !p.thought; }).map(function (p) { return p.text || ''; }).join('');
 }
 
+function retryable(e) {
+  return e && (e.name === 'TimeoutError' || e.name === 'AbortError' || [404, 429, 500, 503].indexOf(e.status) >= 0);
+}
+
 async function callGemini(parts, generationConfig) {
-  const tried = [GEMINI_MODEL];
-  let lastErr;
-  try { return await callGeminiModel(GEMINI_MODEL, parts, generationConfig); }
-  catch (e) {
-    lastErr = e;
-    const again = e && (e.name === 'TimeoutError' || e.name === 'AbortError' || [404, 429, 500, 503].indexOf(e.status) >= 0);
-    if (!again) throw e;
-  }
-  const others = (await discoverModels()).filter(function (m) { return tried.indexOf(m) < 0; }).slice(0, 3);
-  for (let i = 0; i < others.length; i++) {
-    try { return await callGeminiModel(others[i], parts, generationConfig); }
-    catch (e) {
-      lastErr = e;
-      const again = e && (e.name === 'TimeoutError' || e.name === 'AbortError' || [404, 429, 500, 503].indexOf(e.status) >= 0);
-      if (!again) throw e;
+  const HEDGE_MS = 6000;
+  const queue = [GEMINI_MODEL];
+  let lastErr, finished = false, pending = 0, started = 0, discovered = false;
+  return new Promise(function (resolve, reject) {
+    let timer = null;
+    function fail(e) { if (!finished) { finished = true; clearTimeout(timer); reject(e); } }
+    async function startNext() {
+      if (finished) return;
+      if (started >= queue.length && !discovered) {
+        discovered = true;
+        const more = (await discoverModels()).filter(function (m) { return queue.indexOf(m) < 0; }).slice(0, 3);
+        more.forEach(function (m) { queue.push(m); });
+      }
+      if (finished) return;
+      if (started >= queue.length) { if (pending === 0) fail(lastErr); return; }
+      const model = queue[started++];
+      pending++;
+      clearTimeout(timer);
+      timer = setTimeout(startNext, HEDGE_MS);
+      callGeminiModel(model, parts, generationConfig).then(function (t) {
+        if (!finished) { finished = true; clearTimeout(timer); resolve(t); }
+      }, function (e) {
+        lastErr = e;
+        pending--;
+        if (finished) return;
+        if (!retryable(e)) { fail(e); return; }
+        startNext();
+      });
     }
-  }
-  throw lastErr;
+    startNext();
+  });
 }
 
 async function askGemini(prompt) {
